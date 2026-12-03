@@ -77,15 +77,25 @@ class TfxQuantApp(wx.App):
             wx.MessageBox(blocked, "無法切換執行環境", wx.OK | wx.ICON_WARNING)
             self._refresh_frame_environment_selector()
             return
+        previous_settings = self._settings
         log_info(
             _logger,
             "environment_switch_requested",
-            from_environment=self._settings.environment.value,
+            from_environment=previous_settings.environment.value,
             to_environment=environment.value,
         )
         stop_services(self._services)
-        self._settings = self._settings.model_copy(update={"environment": environment})
-        self._services = build_and_start_services(self._settings)
+        next_settings = previous_settings.model_copy(update={"environment": environment})
+        try:
+            next_services = build_and_start_services(next_settings)
+        except Exception as exc:
+            wx.MessageBox(str(exc), "無法切換執行環境", wx.OK | wx.ICON_ERROR, self._frame)
+            self._settings = previous_settings
+            self._services = build_and_start_services(previous_settings)
+            self._open_frame(open_login=False)
+            return
+        self._settings = next_settings
+        self._services = next_services
         self._open_frame(open_login=True)
 
     # -- frame lifecycle -------------------------------------------------------------
@@ -97,6 +107,7 @@ class TfxQuantApp(wx.App):
         self._frame.Show()
         self.SetTopWindow(self._frame)
         if previous is not None:
+            previous.shutdown()
             previous.Destroy()
         if open_login:
             wx.CallAfter(self._frame.open_login_dialog)

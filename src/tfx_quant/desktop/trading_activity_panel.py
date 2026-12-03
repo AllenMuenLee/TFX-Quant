@@ -102,6 +102,11 @@ class TradingActivityPanel(wx.Panel):
 
         self._summary = wx.StaticText(self, label="")
         self._expanded = True
+        self._closing = False
+        self._refresh_pending = False
+        self._last_notebook_height: int | None = None
+        self._last_summary: str | None = None
+        self._grid_snapshots: dict[int, list[tuple[tuple[str, ...], bool, bool]]] = {}
         self._toggle = wx.Button(self, label="▼ 收合交易區")
         self._toggle.Bind(wx.EVT_BUTTON, lambda _event: self._set_expanded(not self._expanded))
         outer = wx.BoxSizer(wx.VERTICAL)
@@ -112,7 +117,7 @@ class TradingActivityPanel(wx.Panel):
         notebook.Bind(wx.EVT_NOTEBOOK_PAGE_CHANGED, self._on_page_changed)
 
         self._timer = wx.Timer(self)
-        self.Bind(wx.EVT_TIMER, lambda _e: self.refresh(), self._timer)
+        self.Bind(wx.EVT_TIMER, self._on_timer, self._timer)
         self.Bind(wx.EVT_WINDOW_DESTROY, self._on_destroy)
         self._unsubscribers = [
             services.event_coordinator.subscribe(OrderStateTransitioned, self._on_event),
@@ -122,8 +127,22 @@ class TradingActivityPanel(wx.Panel):
         self._timer.Start(2000)
         self.refresh()
 
+    def _on_timer(self, _event: wx.TimerEvent) -> None:
+        if self._closing:
+            return
+        self.refresh()
+
     def _on_event(self, _event: object) -> None:
-        wx.CallAfter(self.refresh)
+        if self._closing or self._refresh_pending:
+            return
+        self._refresh_pending = True
+        wx.CallAfter(self._run_coalesced_refresh)
+
+    def _run_coalesced_refresh(self) -> None:
+        self._refresh_pending = False
+        if self._closing:
+            return
+        self.refresh()
 
     def show_history(self) -> None:
         """Reveal executed and hypothetical trades from the dashboard shortcut."""
@@ -137,13 +156,24 @@ class TradingActivityPanel(wx.Panel):
         self._summary.Show(expanded)
         self._notebook.Show(expanded)
         self._toggle.SetLabel("▼ 收合交易區" if expanded else "▶ 展開交易區")
+        self._last_notebook_height = None
         self._resize_history()
 
     def _on_page_changed(self, event: wx.BookCtrlEvent) -> None:
+        self._last_notebook_height = None
         self._resize_history()
         event.Skip()
 
     def _resize_history(self) -> None:
+        if not self._expanded:
+            if self._last_notebook_height != 0:
+                self._last_notebook_height = 0
+                self.Layout()
+                parent = self.GetParent()
+                parent.Layout()
+                if isinstance(parent, wx.ScrolledWindow):
+                    parent.FitInside()
+            return
         grid = self._notebook.GetCurrentPage()
         if isinstance(grid, wx.ListCtrl):
             count = grid.GetItemCount()
@@ -155,35 +185,47 @@ class TradingActivityPanel(wx.Panel):
             else:
                 row_height = grid.GetCharHeight() + self.FromDIP(6)
                 header_height = row_height + self.FromDIP(4)
-            height = header_height + max(1, min(count, _MAX_VISIBLE_TRADES)) * row_height
+            target_height = header_height + max(1, min(count, _MAX_VISIBLE_TRADES)) * row_height
             # Reserve native borders and the horizontal scrollbar, if present.
-            height += max(0, grid.GetSize().height - grid.GetClientSize().height)
+            target_height += max(0, grid.GetSize().height - grid.GetClientSize().height)
+            if target_height == self._last_notebook_height:
+                return
             self._notebook.SetMinSize((-1, -1))
             self._notebook.SetMaxSize((-1, -1))
-            self._notebook.SetPageSize(wx.Size(max(1, grid.GetSize().width), height))
+            self._notebook.SetPageSize(wx.Size(max(1, grid.GetSize().width), target_height))
             height = self._notebook.GetSize().height
             self._notebook.SetMinSize((-1, height))
             self._notebook.SetMaxSize((-1, height))
+            self._last_notebook_height = target_height
         self.Layout()
         parent = self.GetParent()
         parent.Layout()
         if isinstance(parent, wx.ScrolledWindow):
             parent.FitInside()
 
+    def close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        self._timer.Stop()
+        for unsubscribe in self._unsubscribers:
+            unsubscribe()
+        self._unsubscribers.clear()
+
     def _on_destroy(self, event: wx.WindowDestroyEvent) -> None:
         if event.GetEventObject() is self:
-            self._timer.Stop()
-            for unsubscribe in self._unsubscribers:
-                unsubscribe()
+            self.close()
         event.Skip()
 
     def refresh(self) -> None:
+        if self._closing:
+            return
         services = self._services
         end = services.clock.now().value.astimezone(TAIPEI_TZ).date()
         start = end - timedelta(days=62)
 
         orders = build_orders_view(services.order_repository)
-        _fill_grid(
+        self._update_grid(
             self._orders,
             [
                 (
@@ -213,7 +255,7 @@ class TradingActivityPanel(wx.Panel):
         )
 
         positions = build_positions_view(services.position_valuation_service)
-        _fill_grid(
+        self._update_grid(
             self._positions,
             [
                 (
@@ -235,7 +277,7 @@ class TradingActivityPanel(wx.Panel):
         )
 
         pnl = build_pnl_view(services.trade_report_facade, start, end)
-        _fill_grid(
+        self._update_grid(
             self._pnl,
             [
                 (
@@ -260,7 +302,7 @@ class TradingActivityPanel(wx.Panel):
         candidates = list(services.quote_runtime.historical_trades())
         report = build_trade_report_view(services.trade_report_facade, start, end).report
         details = executed_trade_details(report, orders_for_history, candidates)
-        _fill_grid(
+        self._update_grid(
             self._report,
             [
                 (
@@ -341,7 +383,7 @@ class TradingActivityPanel(wx.Panel):
 
         marker = "　[模擬]" if positions.simulation else ""
         total = "—" if positions.total_pnl is None else f"{positions.total_pnl:,.0f}"
-        self._summary.SetLabel(
+        summary_text = (
             f"已實現 {positions.realized_pnl:,.0f}　未實現 {_money(positions.unrealized_pnl)}　"
             f"總計 {total}{marker}　"
             + (
@@ -350,7 +392,24 @@ class TradingActivityPanel(wx.Panel):
                 else "歷史推算：目前商品／契約，假設訊號價成交，不計入損益"
             )
         )
+        if summary_text != self._last_summary:
+            self._last_summary = summary_text
+            self._summary.SetLabel(summary_text)
         self._resize_history()
+
+    def _update_grid(
+        self, grid: wx.ListCtrl, rows: list[tuple[list[str], bool, bool]]
+    ) -> None:
+        snapshot = [(tuple(cells), attention, simulated) for cells, attention, simulated in rows]
+        grid_id = id(grid)
+        if self._grid_snapshots.get(grid_id) == snapshot:
+            return
+        self._grid_snapshots[grid_id] = snapshot
+        grid.Freeze()
+        try:
+            _fill_grid(grid, rows)
+        finally:
+            grid.Thaw()
 
 
 def _grid(parent: wx.Window, columns: list[str]) -> wx.ListCtrl:

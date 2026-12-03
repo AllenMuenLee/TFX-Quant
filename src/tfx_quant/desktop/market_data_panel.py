@@ -65,6 +65,8 @@ class CandlestickCanvas(wx.Panel):
         event.Skip()
 
     def set_bars(self, bars: list[Bar], empty_message: str = "此區間沒有 K 線") -> None:
+        if bars == self._bars and empty_message == self._empty_message:
+            return
         was_at_latest = self._right_index >= len(self._bars)
         self._bars = bars
         self._empty_message = empty_message
@@ -208,6 +210,7 @@ class MarketDataPanel(wx.Panel):
         super().__init__(parent)
         self._services = services
         self._live_mode = True
+        self._closing = False
         self._displayed_target: tuple[Instrument, ContractMonth] | None = None
         self.SetBackgroundColour(_BG)
         self._canvas = CandlestickCanvas(self)
@@ -285,8 +288,9 @@ class MarketDataPanel(wx.Panel):
         self._review_button.Bind(wx.EVT_BUTTON, self._on_review)
         root.Add(self._review_button, 0, wx.BOTTOM, 8)
         root.Add(self._canvas, 1, wx.EXPAND)
+        self._history_editor = HistoryEditorPanel(self, services.quote_runtime, self.refresh)
         root.Add(
-            HistoryEditorPanel(self, services.quote_runtime, self.refresh),
+            self._history_editor,
             0,
             wx.EXPAND | wx.TOP,
             10,
@@ -339,6 +343,8 @@ class MarketDataPanel(wx.Panel):
         self.refresh()
 
     def _on_timer(self, _event: wx.TimerEvent) -> None:
+        if self._closing:
+            return
         # A periodic refresh must never take the application down — an unhandled
         # exception in a wx timer handler leaves the main loop and closes the app.
         try:
@@ -351,9 +357,16 @@ class MarketDataPanel(wx.Panel):
                 error_type=type(exc).__name__,
             )
 
+    def close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        self._timer.Stop()
+        self._history_editor.close()
+
     def _on_destroy(self, event: wx.WindowDestroyEvent) -> None:
         if event.GetEventObject() is self:
-            self._timer.Stop()
+            self.close()
         event.Skip()
 
     def _set_mode(self, live: bool) -> None:
@@ -421,18 +434,26 @@ class MarketDataPanel(wx.Panel):
         if forming is not None and service.forming_needs_review:
             review_starts.add(forming.start)
         self._canvas.review_starts = review_starts
-        self._review_warning.SetLabel(
-            f"⚠ {len(review_starts)} 根 K 棒受斷線重連、訂閱錯誤或行情異常影響，請核對。"
-            "未確認前，含這些棒的 20MA 暫停進場／加碼。"
-            if review_starts
-            else ""
-        )
-        if not review_starts and service.has_market_data_warning:
-            self._review_warning.SetLabel(
+        warning_text = ""
+        if review_starts:
+            warning_text = (
+                f"⚠ {len(review_starts)} 根 K 棒受斷線重連、訂閱錯誤或行情異常影響，請核對。"
+                "未確認前，含這些棒的 20MA 暫停進場／加碼。"
+            )
+        elif service.has_market_data_warning:
+            warning_text = (
                 "⚠ 行情曾發生斷線重連或訂閱錯誤；尚無可核對 K 棒，請檢查連線與行情。"
             )
-        self._review_button.Show(bool(review_starts))
-        self.Layout()
+        layout_changed = False
+        if self._review_warning.GetLabel() != warning_text:
+            self._review_warning.SetLabel(warning_text)
+            layout_changed = True
+        show_review = bool(review_starts)
+        if self._review_button.IsShown() != show_review:
+            self._review_button.Show(show_review)
+            layout_changed = True
+        if layout_changed:
+            self.Layout()
         if not bars:
             if not self._live_mode:
                 empty_message = f"{instrument.display_name_zh} {contract.code} 此區間沒有 K 線"

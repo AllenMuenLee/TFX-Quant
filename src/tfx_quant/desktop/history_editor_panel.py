@@ -75,29 +75,47 @@ class HistoryEditorPanel(wx.Panel):
         except ValueError:
             pass  # No selected contract yet; validation keeps editing disabled.
         self._close.Bind(wx.EVT_TEXT, lambda _event: self._update_editability())
+        self._closing = False
+        self._last_status: str | None = None
         self._timer = wx.Timer(self)
         self.Bind(wx.EVT_TIMER, lambda _event: self._update_editability(), self._timer)
         self.Bind(wx.EVT_WINDOW_DESTROY, self._on_destroy)
         self._timer.Start(1000)
         self._update_editability()
 
+    def close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        self._timer.Stop()
+
     def _on_destroy(self, event: wx.WindowDestroyEvent) -> None:
         if event.GetEventObject() is self:
-            self._timer.Stop()
+            self.close()
         event.Skip()
 
     def _update_editability(self) -> None:
+        if getattr(self, "_closing", False):
+            return
+        status_text: str | None
         try:
             close = self._timestamp()
             self._runtime.validate_history_close(close)
         except ValueError as exc:
             editable = False
-            self._status.SetLabel(str(exc))
+            status_text = str(exc)
         else:
             editable = True
-            if not self._save_button.IsEnabled():
-                self._status.SetLabel("此 K 棒已收盤，可載入或編輯歷史資料。")
-        self._save_button.Enable(editable)
+            status_text = (
+                "此 K 棒已收盤，可載入或編輯歷史資料。"
+                if not self._save_button.IsEnabled()
+                else None
+            )
+        if status_text is not None and status_text != getattr(self, "_last_status", None):
+            self._last_status = status_text
+            self._status.SetLabel(status_text)
+        if self._save_button.IsEnabled() != editable:
+            self._save_button.Enable(editable)
         for control in self._fields.values():
             control.Enable(editable)
         can_advance = False

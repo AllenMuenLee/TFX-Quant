@@ -15,6 +15,8 @@ class ReconciliationPanel(wx.Panel):
     def __init__(self, parent: wx.Window, services: ServiceContainer) -> None:
         super().__init__(parent)
         self._services = services
+        self._closing = False
+        self._last_label: str | None = None
 
         outer = wx.BoxSizer(wx.VERTICAL)
         header = wx.StaticText(self, label="自動持倉核對")
@@ -31,19 +33,29 @@ class ReconciliationPanel(wx.Panel):
         self.refresh()
 
     def _on_timer(self, _event: wx.TimerEvent) -> None:
+        if self._closing:
+            return
         self.refresh()
+
+    def close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        self._timer.Stop()
 
     def _on_destroy(self, event: wx.WindowDestroyEvent) -> None:
         if event.GetEventObject() is self:
-            self._timer.Stop()
+            self.close()
         event.Skip()
 
     def refresh(self) -> None:
+        if self._closing:
+            return
         self._render(self._services.reconciliation_service.last_record)
 
     def _render(self, record: ReconciliationRecord | None) -> None:
         if record is None:
-            self._status.SetLabel("等待登入後自動核對本機與線上持倉")
+            self._set_status("等待登入後自動核對本機與線上持倉")
             return
 
         lines = [
@@ -61,4 +73,9 @@ class ReconciliationPanel(wx.Panel):
             lines.append("核對一致")
         else:
             lines.append(f"核對異常：{record.discrepancy.value}；交易已進入緊急暫停")
-        self._status.SetLabel("\n".join(lines))
+        self._set_status("\n".join(lines))
+
+    def _set_status(self, label: str) -> None:
+        if label != self._last_label:
+            self._last_label = label
+            self._status.SetLabel(label)

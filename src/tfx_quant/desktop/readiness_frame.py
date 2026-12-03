@@ -229,11 +229,14 @@ class ReadinessFrame(wx.Frame):
         self._night_resume_timer.StartOnce(max(1, round((wake_at - now).total_seconds() * 1000)))
 
     def _on_night_resume_wake(self, _event: wx.TimerEvent) -> None:
+        if getattr(self, "_closing", False):
+            return
         # Connect at 14:59:50 rather than delaying login until the first trade.
         try:
             self._resume_market_data()
         finally:
-            self._arm_night_resume()
+            if not getattr(self, "_closing", False):
+                self._arm_night_resume()
 
     def _resume_market_data(self) -> None:
         try:
@@ -262,10 +265,7 @@ class ReadinessFrame(wx.Frame):
 
     def _on_destroy(self, event: wx.WindowDestroyEvent) -> None:
         if event.GetEventObject() is self:
-            self._closing = True
-            self._contract_rollover_timer.Stop()
-            self._night_resume_timer.Stop()
-            self._quote_watchdog_timer.Stop()
+            self.shutdown()
         event.Skip()
 
     def _on_show_trade_history(self, _event: wx.CommandEvent) -> None:
@@ -357,6 +357,8 @@ class ReadinessFrame(wx.Frame):
         wx.CallAfter(self._refresh)
 
     def _refresh(self) -> None:
+        if self._closing or not self:
+            return
         if self._services.simulation:
             quote_ready = self._services.quote_runtime.state is QuoteConnectionState.LOGGED_ON
             self._login_state.SetLabel(
@@ -379,11 +381,32 @@ class ReadinessFrame(wx.Frame):
         self._selector.refresh()
         self._market.refresh()
 
-    def _on_close(self, event: wx.CloseEvent) -> None:
+    def shutdown(self) -> None:
+        """Stop all timers and unsubscribe event handlers before destroying the frame.
+
+        Stopping child timers and unsubscribing synchronously before `Destroy()` prevents
+        pending timer ticks or queued `wx.CallAfter` callbacks from touching widgets
+        mid-teardown (which can trigger native heap corruption on Windows).
+        """
+        if self._closing:
+            return
         self._closing = True
         self._contract_rollover_timer.Stop()
         self._night_resume_timer.Stop()
         self._quote_watchdog_timer.Stop()
+        for child in (
+            getattr(self, "_market", None),
+            getattr(self, "_activity", None),
+            getattr(self, "_reconciliation", None),
+            getattr(self, "_emergency_flatten", None),
+        ):
+            close = getattr(child, "close", None)
+            if callable(close):
+                close()
         for unsubscribe in self._unsubscribers:
             unsubscribe()
+        self._unsubscribers.clear()
+
+    def _on_close(self, event: wx.CloseEvent) -> None:
+        ReadinessFrame.shutdown(self)
         event.Skip()
